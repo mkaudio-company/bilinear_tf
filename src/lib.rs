@@ -10,182 +10,137 @@
 //! let result = bilinear_tf_distribution(&input, cone_shape, 0.001);
 //! ```
 
+mod fft;
+
+use fft::Fft;
 use no_denormals::*;
-use num_complex::Complex;
 use rayon::prelude::*;
-use std::f64::consts::TAU;
-use wide::f64x4;
+use std::f64::consts::PI;
+
+pub use num_complex::Complex;
+
+/// Rows (or columns) moved at once when transposing, to stay within the cache.
+const BLOCK: usize = 32;
 
 /// Cohen's Class Distribution Function.
 ///
+/// Returns `result[time][freq]`, with `input.len()` times and frequencies. The ambiguity function
+/// of `input` is multiplied by `kernel(eta, tau, alpha)` and transformed back:
+///
 /// `exp(i*2*pi*(time*eta + freq*tau)/len)` is separable into
-/// `exp(i*2*pi*time*eta/len) * exp(i*2*pi*freq*tau/len)`, so the distribution is computed as
-/// two `O(len^3)` DFT passes (over tau, then over eta) instead of one naive `O(len^4)` double
-/// sum, with the inner dot products SIMD-accelerated via [`complex_phase_dot`].
+/// `exp(i*2*pi*time*eta/len) * exp(i*2*pi*freq*tau/len)`, so this takes one FFT pass over eta and
+/// one over tau, `O(len^2 * log(len))` in total for any length.
+///
+/// `eta` and `tau` are passed to the kernel as bin indices in `0..len`, not as normalized
+/// frequencies, so `alpha` usually has to shrink as the input gets longer.
+///
+/// An empty input gives an empty result.
 pub fn bilinear_tf_distribution<F: Fn(f64, f64, f64) -> f64 + Sync>(
     input: &[f64],
     kernel: F,
     alpha: f64,
 ) -> Vec<Vec<f64>> {
-    no_denormals(|| {
-        let len = input.len();
-        let ambiguity = ambiguity(input);
-
-        let weighted: Vec<Vec<Complex<f64>>> = (0..len)
-            .into_par_iter()
-            .map(|eta| {
-                (0..len)
-                    .map(|tau| ambiguity[eta][tau] * kernel(eta as f64, tau as f64, alpha))
-                    .collect()
-            })
-            .collect();
-
-        // Pass 1: DFT over tau for each eta row -> intermediate[eta][freq].
-        let intermediate: Vec<Vec<Complex<f64>>> = weighted
-            .par_iter()
-            .map(|row| {
-                (0..len)
-                    .map(|freq| complex_phase_dot(row, TAU * freq as f64 / len as f64))
-                    .collect()
-            })
-            .collect();
-
-        // Transpose to [freq][eta] so pass 2 can DFT over contiguous eta values.
-        let mut columns = vec![vec![Complex::new(0.0, 0.0); len]; len];
-        for (eta, row) in intermediate.iter().enumerate() {
-            for (freq, value) in row.iter().enumerate() {
-                columns[freq][eta] = *value;
-            }
-        }
-
-        // Pass 2: DFT over eta for each freq column -> by_freq[freq][time].
-        let by_freq: Vec<Vec<f64>> = columns
-            .par_iter()
-            .map(|column| {
-                (0..len)
-                    .map(|time| {
-                        complex_phase_dot(column, TAU * time as f64 / len as f64).re
-                            / (len * len) as f64
-                    })
-                    .collect()
-            })
-            .collect();
-
-        // Transpose back to [time][freq].
-        let mut result = vec![vec![0.0; len]; len];
-        for (freq, row) in by_freq.iter().enumerate() {
-            for (time, value) in row.iter().enumerate() {
-                result[time][freq] = *value;
-            }
-        }
-        result
-    })
-}
-
-/// Ambiguity Function.
-#[inline]
-fn ambiguity(input: &[f64]) -> Vec<Vec<Complex<f64>>> {
     let len = input.len();
-
-    // For a fixed tau, the lag product input[t + tau/2] * input[t - tau/2] does not depend on
-    // eta, so it is computed once per tau and reused for the DFT over eta below, instead of
-    // being recomputed len times as in the naive triple-nested-loop formulation.
-    let by_tau: Vec<Vec<Complex<f64>>> = (0..len)
-        .into_par_iter()
-        .map(|tau| {
-            let half = tau / 2;
-            if half >= len - half {
-                return vec![Complex::new(0.0, 0.0); len];
-            }
-
-            let products: Vec<f64> = (half..len - half)
-                .map(|t| input[t + half] * input[t - half])
-                .collect();
-
-            (0..len)
-                .map(|eta| {
-                    let angle_step = -TAU * eta as f64 / len as f64;
-                    let rotation = Complex::new(0.0, angle_step * half as f64).exp();
-                    rotation * phase_dot_real(&products, angle_step)
-                })
-                .collect()
-        })
-        .collect();
-
-    // Transpose from [tau][eta] to [eta][tau].
-    let mut result = vec![vec![Complex::new(0.0, 0.0); len]; len];
-    for (tau, row) in by_tau.iter().enumerate() {
-        for (eta, value) in row.iter().enumerate() {
-            result[eta][tau] = *value;
-        }
+    if len == 0 {
+        return Vec::new();
     }
+    let fft = Fft::new(len);
+
+    // Pass 1: weight each ambiguity row and transform it over eta -> by_tau[tau][time].
+    let mut by_tau = ambiguity_by_tau(input, &fft);
+    by_tau
+        .par_chunks_mut(len)
+        .enumerate()
+        .for_each_init(Vec::new, |scratch, (tau, row)| {
+            no_denormals(|| {
+                for (eta, value) in row.iter_mut().enumerate() {
+                    *value *= kernel(eta as f64, tau as f64, alpha);
+                }
+                fft.inverse(row, scratch);
+            })
+        });
+
+    // Pass 2: gather each time across all tau and transform over tau -> result[time][freq].
+    let scale = 1.0 / (len as f64 * len as f64);
+    let mut result = vec![Vec::new(); len];
+    result.par_chunks_mut(BLOCK).enumerate().for_each_init(
+        || (vec![Complex::new(0.0, 0.0); BLOCK * len], Vec::new()),
+        |(columns, scratch), (block, rows)| {
+            no_denormals(|| {
+                gather_columns(&by_tau, len, block * BLOCK, rows.len(), columns);
+                for (row, column) in rows.iter_mut().zip(columns.chunks_exact_mut(len)) {
+                    fft.inverse(column, scratch);
+                    *row = column.iter().map(|value| value.re * scale).collect();
+                }
+            })
+        },
+    );
     result
 }
 
-/// Computes `sum_k values[k] * exp(i * angle_step * k)`, i.e. a single-frequency DFT
-/// coefficient, using 4-lane SIMD for the trigonometry and multiply-accumulate.
-#[inline]
-fn phase_dot_real(values: &[f64], angle_step: f64) -> Complex<f64> {
-    let mut acc_re = f64x4::ZERO;
-    let mut acc_im = f64x4::ZERO;
-    let mut angles = f64x4::new([0.0, angle_step, 2.0 * angle_step, 3.0 * angle_step]);
-    let step = f64x4::splat(4.0 * angle_step);
-
-    let chunks = values.chunks_exact(4);
-    let remainder = chunks.remainder();
-    for chunk in chunks {
-        let v = f64x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let (sin_a, cos_a) = angles.sin_cos();
-        acc_re += v * cos_a;
-        acc_im += v * sin_a;
-        angles += step;
+/// Ambiguity Function.
+///
+/// Returns `result[eta][tau]`, the sum over `t` of
+/// `input[t + tau/2] * input[t - tau/2] * exp(-i*2*pi*eta*t/len)` with `tau/2` rounded down and
+/// samples outside of the input taken as zero.
+pub fn ambiguity(input: &[f64]) -> Vec<Vec<Complex<f64>>> {
+    let len = input.len();
+    if len == 0 {
+        return Vec::new();
     }
-
-    let mut re = acc_re.reduce_add();
-    let mut im = acc_im.reduce_add();
-
-    let processed = values.len() - remainder.len();
-    for (k, &value) in remainder.iter().enumerate() {
-        let angle = angle_step * (processed + k) as f64;
-        re += value * angle.cos();
-        im += value * angle.sin();
-    }
-
-    Complex::new(re, im)
+    let by_tau = ambiguity_by_tau(input, &Fft::new(len));
+    let mut result = vec![vec![Complex::new(0.0, 0.0); len]; len];
+    result
+        .par_chunks_mut(BLOCK)
+        .enumerate()
+        .for_each(|(block, rows)| {
+            for (tau, line) in by_tau.chunks_exact(len).enumerate() {
+                for (row, value) in rows.iter_mut().zip(&line[block * BLOCK..]) {
+                    row[tau] = *value;
+                }
+            }
+        });
+    result
 }
 
-/// Computes `sum_k values[k] * exp(i * angle_step * k)` for complex `values`, using 4-lane
-/// SIMD for the trigonometry and multiply-accumulate.
-#[inline]
-fn complex_phase_dot(values: &[Complex<f64>], angle_step: f64) -> Complex<f64> {
-    let mut acc_re = f64x4::ZERO;
-    let mut acc_im = f64x4::ZERO;
-    let mut angles = f64x4::new([0.0, angle_step, 2.0 * angle_step, 3.0 * angle_step]);
-    let step = f64x4::splat(4.0 * angle_step);
+/// The ambiguity function as one flat buffer, `result[tau * len + eta]`.
+fn ambiguity_by_tau(input: &[f64], fft: &Fft) -> Vec<Complex<f64>> {
+    let len = input.len();
+    let mut result = vec![Complex::new(0.0, 0.0); len * len];
+    // tau and tau + 1 share the same lag product when tau is even, so rows are handled in pairs.
+    result
+        .par_chunks_mut(2 * len)
+        .enumerate()
+        .for_each_init(Vec::new, |scratch, (half, rows)| {
+            if half >= len - half {
+                return;
+            }
+            let (row, next) = rows.split_at_mut(len);
+            for (t, value) in row.iter_mut().enumerate().take(len - half).skip(half) {
+                value.re = input[t + half] * input[t - half];
+            }
+            fft.forward(row, scratch);
+            if !next.is_empty() {
+                next.copy_from_slice(row);
+            }
+        });
+    result
+}
 
-    let chunks = values.chunks_exact(4);
-    let remainder = chunks.remainder();
-    for chunk in chunks {
-        let vre = f64x4::new([chunk[0].re, chunk[1].re, chunk[2].re, chunk[3].re]);
-        let vim = f64x4::new([chunk[0].im, chunk[1].im, chunk[2].im, chunk[3].im]);
-        let (sin_a, cos_a) = angles.sin_cos();
-        acc_re += vre * cos_a - vim * sin_a;
-        acc_im += vre * sin_a + vim * cos_a;
-        angles += step;
+/// Copies `count` columns of the `len` x `len` matrix `source`, starting at `first`, to the rows
+/// of `columns`.
+fn gather_columns(
+    source: &[Complex<f64>],
+    len: usize,
+    first: usize,
+    count: usize,
+    columns: &mut [Complex<f64>],
+) {
+    for (row, line) in source.chunks_exact(len).enumerate() {
+        for (column, value) in line[first..first + count].iter().enumerate() {
+            columns[column * len + row] = *value;
+        }
     }
-
-    let mut re = acc_re.reduce_add();
-    let mut im = acc_im.reduce_add();
-
-    let processed = values.len() - remainder.len();
-    for (k, value) in remainder.iter().enumerate() {
-        let angle = angle_step * (processed + k) as f64;
-        let (sin_a, cos_a) = angle.sin_cos();
-        re += value.re * cos_a - value.im * sin_a;
-        im += value.re * sin_a + value.im * cos_a;
-    }
-
-    Complex::new(re, im)
 }
 
 /// Wigner Distribution Function
@@ -209,20 +164,44 @@ pub fn rihaczek(eta: f64, tau: f64, alpha: f64) -> f64 {
 /// Zhao-Atlas-Marks Distribution Function
 #[inline]
 pub fn cone_shape(eta: f64, tau: f64, alpha: f64) -> f64 {
-    let pi_eta_tau = std::f64::consts::PI * eta * tau;
-    if pi_eta_tau == 0.0 {
-        return 1.0;
+    sinc(eta * tau) * (-2.0 * PI * alpha * tau.powi(2)).exp()
+}
+
+/// Born-Jordan Distribution Function
+///
+/// Use `alpha = 1 / input.len()` for the classic distribution.
+#[inline]
+pub fn born_jordan(eta: f64, tau: f64, alpha: f64) -> f64 {
+    sinc(alpha * eta * tau)
+}
+
+/// Margenau-Hill Distribution Function
+///
+/// Use `alpha = 1 / input.len()` for the classic distribution.
+#[inline]
+pub fn margenau_hill(eta: f64, tau: f64, alpha: f64) -> f64 {
+    (PI * alpha * eta * tau).cos()
+}
+
+/// `sin(pi*x) / (pi*x)`
+#[inline]
+fn sinc(x: f64) -> f64 {
+    let x = PI * x;
+    if x == 0.0 {
+        1.0
+    } else {
+        x.sin() / x
     }
-    (pi_eta_tau.sin() / pi_eta_tau) * (-2.0 * std::f64::consts::PI * alpha * tau.powi(2)).exp()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::prelude::*;
+    use std::f64::consts::TAU;
 
     /// Direct, unoptimized O(len^4) evaluation of Cohen's class distribution, kept only as a
-    /// correctness reference for the SIMD/DFT-based implementation above.
+    /// correctness reference for the FFT-based implementation above.
     fn naive_reference<F: Fn(f64, f64, f64) -> f64>(
         input: &[f64],
         kernel: F,
@@ -235,11 +214,11 @@ mod tests {
                 (0..len)
                     .map(|freq| {
                         let mut sum = 0.0;
-                        for eta in 0..len {
-                            for tau in 0..len {
+                        for (eta, row) in ambiguity.iter().enumerate() {
+                            for (tau, value) in row.iter().enumerate() {
                                 let exponent =
                                     TAU * ((time * eta + freq * tau) as f64) / len as f64;
-                                sum += (ambiguity[eta][tau]
+                                sum += (value
                                     * kernel(eta as f64, tau as f64, alpha)
                                     * Complex::new(0.0, exponent).exp())
                                 .re;
@@ -265,18 +244,56 @@ mod tests {
     #[test]
     fn matches_naive_reference() {
         let mut rng = StdRng::seed_from_u64(42);
-        let input: Vec<f64> = (0..21).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        for len in [0, 1, 2, 3, 16, 21] {
+            let input: Vec<f64> = (0..len).map(|_| rng.gen_range(-1.0..1.0)).collect();
 
-        for (kernel, alpha) in [
-            (wigner as fn(f64, f64, f64) -> f64, 0.001),
-            (choi_williams, 0.05),
-            (rihaczek, 0.02),
-            (cone_shape, 0.001),
-        ] {
-            let optimized = bilinear_tf_distribution(&input, kernel, alpha);
-            let reference = naive_reference(&input, kernel, alpha);
-            assert_close(&optimized, &reference, 1e-8);
+            for (kernel, alpha) in [
+                (wigner as fn(f64, f64, f64) -> f64, 0.001),
+                (choi_williams, 0.05),
+                (rihaczek, 0.02),
+                (cone_shape, 0.001),
+                (born_jordan, 0.05),
+                (margenau_hill, 0.05),
+            ] {
+                let optimized = bilinear_tf_distribution(&input, kernel, alpha);
+                let reference = naive_reference(&input, kernel, alpha);
+                assert_close(&optimized, &reference, 1e-8);
+            }
         }
+    }
+
+    #[test]
+    fn ambiguity_matches_its_definition() {
+        let mut rng = StdRng::seed_from_u64(7);
+        // 45 is longer than one block of the transpose.
+        for len in [1, 8, 45] {
+            let input: Vec<f64> = (0..len).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let result = ambiguity(&input);
+            assert_eq!(result.len(), len);
+            for (eta, row) in result.iter().enumerate() {
+                assert_eq!(row.len(), len);
+                for (tau, value) in row.iter().enumerate() {
+                    let half = tau / 2;
+                    let expected: Complex<f64> = (half..len.saturating_sub(half))
+                        .map(|t| {
+                            input[t + half]
+                                * input[t - half]
+                                * Complex::from_polar(1.0, -TAU * (eta * t) as f64 / len as f64)
+                        })
+                        .sum();
+                    assert!((value - expected).norm() < 1e-10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cone_shape_decays_along_tau_at_zero_eta() {
+        let decay = (-2.0 * PI * 0.01 * 9.0).exp();
+        assert!((cone_shape(0.0, 3.0, 0.01) - decay).abs() < 1e-12);
+        // Continuous: the value next to zero is close to the value at zero.
+        assert!((cone_shape(1e-9, 3.0, 0.01) - decay).abs() < 1e-9);
+        assert_eq!(cone_shape(5.0, 0.0, 0.01), 1.0);
     }
 
     #[test]

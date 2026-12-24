@@ -11,10 +11,11 @@ Cohen's class distributions provide a general framework for time-frequency analy
 
 ## Features
 
-- Compute the ambiguity function of a signal.
+- Compute the ambiguity function of a signal with `ambiguity`.
 - Apply a kernel function to the ambiguity function.
 - Transform the modified ambiguity function back to the time-frequency domain.
-- Use different kernel functions (e.g., Wigner, Choi-Williams, Rihaczek, and Zhao-Atlas-Marks).
+- Use different kernel functions (Wigner, Choi-Williams, Rihaczek, Zhao-Atlas-Marks, Born-Jordan, and Margenau-Hill), or any function of `(eta, tau, alpha)`. `eta` and `tau` are bin indices, so scale `alpha` to the length of the input.
+- `O(n^2 log n)` for inputs of any length, on all cores.
 
 ## Usage
 ```rust
@@ -28,6 +29,7 @@ let result = bilinear_tf_distribution(&input, cone_shape, 0.001);
 ```
 
 ## Changelog
+* Unreleased - Replaced the O(n^3) DFT passes with FFTs (O(n^2 log n)) for any length. Added the `born_jordan` and `margenau_hill` kernels, made `ambiguity` public, and accept an empty input. `cone_shape` now decays along tau at zero eta too, where it used to return 1. Removed the `wide` dependency.
 * 0.3.0 - Reworked `bilinear_tf_distribution` to exploit the separability of the exponential kernel, computing it as two DFT passes (O(n^3)) instead of a naive O(n^4) double sum, and SIMD-accelerated the inner dot products.
 * 0.2.1 - Added document.
 * 0.2.0 - Used rayon for multithreading.
