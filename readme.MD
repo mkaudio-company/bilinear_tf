@@ -29,7 +29,7 @@ let result = bilinear_tf_distribution(&input, cone_shape, 0.001);
 ```
 
 ## Changelog
-* Unreleased - Replaced the O(n^3) DFT passes with FFTs (O(n^2 log n)) for any length. Added the `born_jordan` and `margenau_hill` kernels, made `ambiguity` public, and accept an empty input. `cone_shape` now decays along tau at zero eta too, where it used to return 1. Removed the `wide` dependency.
+* 0.4.0 - Replaced the O(n^3) DFT passes with FFTs (O(n^2 log n)) for any length. Added the `born_jordan` and `margenau_hill` kernels, made `ambiguity` public, and accept an empty input. `cone_shape` now decays along tau at zero eta too, where it used to return 1. Removed the `wide` dependency.
 * 0.3.0 - Reworked `bilinear_tf_distribution` to exploit the separability of the exponential kernel, computing it as two DFT passes (O(n^3)) instead of a naive O(n^4) double sum, and SIMD-accelerated the inner dot products.
 * 0.2.1 - Added document.
 * 0.2.0 - Used rayon for multithreading.
